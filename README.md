@@ -81,6 +81,13 @@ Open **http://127.0.0.1:7860** in your browser.
 python code_agent.py
 ```
 
+**Python Validation:**
+```bash
+python validate_python.py
+```
+
+This runs `compileall` across the repository and the safety unit tests under `tests/`.
+
 **Dry-Run Mode (Inspect & Propose Only, Zero File Writes):**
 ```bash
 python code_agent.py --ui --dry-run

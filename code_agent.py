@@ -18,6 +18,8 @@ import sys
 import json
 import subprocess
 import tempfile
+import re
+import shlex
 from datetime import datetime
 from pathlib import Path
 from typing import List, Dict, Any, Tuple
@@ -56,18 +58,34 @@ TOOL_ALIASES = {
 # ====================== LOW-LEVEL HELPERS ======================
 
 def run_cmd(cmd: str, cwd: str = ".") -> str:
-    blocked = ("git push", "gh pr create")
-    if any(b in cmd for b in blocked):
-        return f"Blocked '{cmd}': remote push/PR commands are disabled in automatic shell execution."
+    blocked_remote = ("git push", "gh pr create")
+    if any(b in cmd.lower() for b in blocked_remote):
+        return f"Blocked '{cmd}': remote push/PR commands require the dedicated confirmed PR workflow."
+
+    dangerous = (
+        "git reset --hard", "git clean", "git checkout --",
+        "rm -rf", "remove-item", "format ", "shutdown",
+        "mkfs", "dd ", "diskpart", "bcdedit",
+    )
+    if any(b in cmd.lower() for b in dangerous):
+        return f"Blocked unsafe command: {cmd}"
+
+    if re.search(r"[;&|<>`]", cmd):
+        return f"Blocked shell operators in command: {cmd}. Use a direct tool or a non-piped command."
 
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GCM_INTERACTIVE"] = "never"
 
     try:
+        argv = shlex.split(cmd, posix=(os.name != "nt"))
+        if not argv:
+            return "Error: empty command"
+        if os.name == "nt":
+            argv = [arg[1:-1] if len(arg) >= 2 and arg[0] == arg[-1] and arg[0] in "\"'" else arg for arg in argv]
         result = subprocess.run(
-            cmd,
-            shell=True,
+            argv,
+            shell=False,
             cwd=cwd,
             env=env,
             stdin=subprocess.DEVNULL,
@@ -154,7 +172,17 @@ def write_file(path: str, content: str) -> str:
     if not path or not path.strip():
         return "❌ Failed to write: empty file path."
 
-    p = Path(path)
+    p = Path(path).expanduser()
+    try:
+        p = p.resolve()
+        repo_root = Path(".").resolve()
+        p.relative_to(repo_root)
+    except (OSError, ValueError):
+        return f"❌ Refused to write outside the repository: '{path}'."
+
+    if ".git" in p.parts:
+        return f"❌ Refused to write inside .git: '{path}'."
+
     if path.endswith(("/", "\\")) or p.is_dir():
         return f"❌ Refused to write to directory path '{path}'. Specify a concrete file path."
 
@@ -208,6 +236,8 @@ def create_branch(branch_name: str = None) -> str:
         return "Not a git repository."
     if not branch_name:
         branch_name = f"ai-improve/{datetime.now().strftime('%Y%m%d-%H%M')}"
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}", branch_name):
+        return "Invalid branch name."
     if run_cmd(f"git branch --list {branch_name}").strip():
         run_cmd(f"git checkout {branch_name}")
         return f"Switched to existing branch: {branch_name}"
@@ -219,9 +249,10 @@ def commit_changes(message: str) -> str:
         return "Not a git repository."
     if DRY_RUN:
         return f"[DRY-RUN] Would commit: {message}"
-    run_cmd("git add -A && git reset -- '*.bak' 2>/dev/null || true")
-    safe_msg = message.replace('"', '\\"')
-    return run_cmd(f'git commit -m "{safe_msg}"')
+    staged = run_cmd("git add -A -- . :!*.bak")
+    if staged.startswith("Error") or staged.startswith("Blocked"):
+        return staged
+    return run_cmd(f'git commit -m "{message}"')
 
 def show_diff(path: str = None) -> str:
     if path:
@@ -241,19 +272,21 @@ def run_tests() -> str:
     results = []
 
     if any(Path(".").rglob("test_*.py")) or any(Path(".").rglob("*_test.py")) or Path("tests").exists():
-        r = run_cmd("pytest -q --tb=no 2>/dev/null || python -m pytest -q --tb=no 2>/dev/null || true")
+        r = run_cmd("python -m pytest -q --tb=no")
+        if r.startswith("Error") or "not found" in r.lower():
+            r = run_cmd("pytest -q --tb=no")
         results.append(f"pytest:\n{r[:2500]}")
 
     if Path("package.json").exists():
-        r = run_cmd("npm test -- --watchAll=false 2>/dev/null || yarn test --watchAll=false 2>/dev/null || true")
+        r = run_cmd("npm test -- --watchAll=false")
         results.append(f"npm/yarn test:\n{r[:2000]}")
 
     if any(Path(".").rglob("*_test.go")):
-        r = run_cmd("go test ./... 2>/dev/null || true")
+        r = run_cmd("go test ./...")
         results.append(f"go test:\n{r[:2000]}")
 
     if Path("Cargo.toml").exists():
-        r = run_cmd("cargo test 2>/dev/null || true")
+        r = run_cmd("cargo test")
         results.append(f"cargo test:\n{r[:2000]}")
 
     if not results:
@@ -271,28 +304,54 @@ def create_pull_request(title: str, body: str = "") -> str:
     if branch in {"main", "master"}:
         return "You are on main/master. Create a feature branch first."
 
-    push = run_cmd(f"git push -u origin {branch}")
-
     body = body or "AI-assisted code improvements."
     with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as f:
         f.write(body)
         body_file = f.name
 
-    cmd = f'gh pr create --title "{title}" --body-file "{body_file}"'
-    result = run_cmd(cmd)
-    os.unlink(body_file)
-    return f"Push result:\n{push}\n\nPR result:\n{result}"
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GCM_INTERACTIVE"] = "never"
+    try:
+        push = subprocess.run(
+            ["git", "push", "-u", "origin", branch],
+            cwd=".",
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        push_out = (push.stdout + push.stderr).strip() or "(no output)"
+        pr = subprocess.run(
+            ["gh", "pr", "create", "--title", title, "--body-file", body_file],
+            cwd=".",
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        pr_out = (pr.stdout + pr.stderr).strip() or "(no output)"
+        return f"Push result:\n{push_out}\n\nPR result:\n{pr_out}"
+    except Exception as e:
+        return f"Failed to create PR: {e}"
+    finally:
+        try:
+            os.unlink(body_file)
+        except OSError:
+            pass
 
 def run_linter() -> str:
     results = []
     if any(Path(".").rglob("*.py")):
-        r = run_cmd("ruff check . --output-format=text 2>/dev/null || true")
-        if r.strip():
+        r = run_cmd("ruff check . --output-format=text")
+        if r.strip() and not r.startswith("Error"):
             results.append(f"Ruff:\n{r[:3500]}")
     if Path("package.json").exists():
-        r = run_cmd("npx eslint . --ext .js,.jsx,.ts,.tsx 2>/dev/null | head -60 || true")
-        if r.strip():
-            results.append(f"ESLint:\n{r}")
+        r = run_cmd("npx eslint . --ext .js,.jsx,.ts,.tsx")
+        if r.strip() and r != "(no output)" and not r.startswith("Error"):
+            results.append(f"ESLint:\n{r[:3500]}")
     return "\n\n".join(results) if results else "No linter issues found."
 
 def get_project_structure() -> str:
@@ -366,6 +425,7 @@ def extract_text_tool_calls(content: str) -> List[Tuple[str, Dict[str, Any]]]:
 class CodeImprovementAgent:
     def __init__(self):
         self.messages = []
+        self.confirmed_mutations = set()
         dry = "\n\n⚠️  CURRENT MODE: DRY-RUN (no files will be modified)" if DRY_RUN else ""
         self.system_prompt = f"""You are a senior software engineer helping improve a local codebase.{dry}
 
@@ -382,8 +442,59 @@ Explore → Lint → Read key files → Propose improvements → Wait for confir
 Create branch → Write files → Run tests → Commit → (PR or patch)
 """
 
+    def _guard_mutating_tool(self, name: str, args: Dict[str, Any]) -> str:
+        confirmation = " ".join(self.confirmed_mutations).lower()
+
+        action_confirmation = {
+            "write_file": ({"write", "apply", "implement", "modify", "change", "proceed", "confirm", "approved", "yes"}, "file write"),
+            "write_files": ({"write", "apply", "implement", "modify", "change", "proceed", "confirm", "approved", "yes"}, "file writes"),
+            "create_branch": ({"create", "branch", "switch", "proceed", "confirm", "approved", "yes"}, "branch creation"),
+            "commit_changes": ({"commit", "proceed", "confirm", "approved", "yes"}, "commit"),
+            "create_pull_request": ({"pull request", "pr", "create pr", "proceed", "confirm", "approved", "yes"}, "pull request creation"),
+            "export_patch": ({"export", "patch", "proceed", "confirm", "approved", "yes"}, "patch export"),
+        }
+
+        if name not in action_confirmation:
+            if name != "run_command":
+                return ""
+            cmd = str(args.get("cmd", "")).lower()
+            if not any(op in cmd for op in ("git ", "npm ", "gh ", "terraform ", "kubectl ", "apply ", "helm ")):
+                return ""
+            if "git push" in cmd or "gh pr create" in cmd:
+                keywords = action_confirmation["create_pull_request"][0]
+                action = "pull request creation"
+            elif any(cmd.startswith(op) for op in ("git checkout", "git add", "git commit", "git branch")):
+                if "commit" in cmd:
+                    keywords = action_confirmation["commit_changes"][0]
+                    action = "commit"
+                else:
+                    keywords = action_confirmation["create_branch"][0]
+                    action = "branch creation"
+            elif "git " in cmd:
+                keywords = {"confirm", "approved", "proceed", "yes"}
+                action = "Git operation"
+            else:
+                keywords = {"apply", "run", "implement", "proceed", "confirm", "approved", "yes"}
+                action = "system command"
+        else:
+            keywords, action = action_confirmation[name]
+
+        if not any(re.search(rf"\b{re.escape(word)}\b", confirmation) for word in keywords):
+            return f"Refused {action}: no explicit confirmation in the latest user request."
+        return ""
+
     def _execute_tool_call(self, name: str, args: Dict[str, Any], call_id: str) -> None:
         resolved_name = resolve_tool_name(name)
+        guard_error = self._guard_mutating_tool(resolved_name, args)
+        if guard_error:
+            print(f"← BLOCKED: {guard_error}")
+            self.messages.append({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "name": resolved_name,
+                "content": guard_error
+            })
+            return
         display = {k: (f"[{len(v)} files]" if k == "files" else
                        (v[:70] + "..." if isinstance(v, str) and len(v) > 70 else v))
                    for k, v in args.items()}
@@ -425,6 +536,7 @@ Create branch → Write files → Run tests → Commit → (PR or patch)
         if not self.messages:
             self.messages.append({"role": "system", "content": self.system_prompt})
         self.messages.append({"role": "user", "content": user_message})
+        self.confirmed_mutations = {user_message.lower()}
         seen_calls = set()
 
         for step in range(max_steps):
@@ -885,6 +997,7 @@ def launch_ui():
 
     def clear_chat():
         agent.messages = []
+        agent.confirmed_mutations = set()
         return [], "idle"
 
     with gr.Blocks(title="Code Improvement Agent") as demo:
