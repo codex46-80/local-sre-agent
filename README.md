@@ -12,7 +12,12 @@ A local-first **AI Software & SRE Engineering Agent** powered by **Ollama** (`qw
 - **Built-In Safety Guardrails:**
   - Never modifies files, creates branches, or commits without explicit user confirmation.
   - Automatic `.bak` backups on file overwrites (excluded from `git commit`).
-  - Duplicate tool-call loop protection, chunked large-file reading, and non-interactive shell execution.
+  - Restricts file writes to the repository and refuses writes inside `.git` or outside the repository.
+  - Blocks shell operators and destructive commands such as `git reset --hard`, `git clean`, and `rm -rf`.
+  - Runs Git, tests, linters, and other commands without shell interpretation where possible.
+  - Duplicate tool-call loop protection, chunked large-file reading, and action-specific confirmation checks.
+- **Python Validation:** Compiles Python sources and runs focused safety unit tests.
+- **Continuous Validation:** GitHub Actions runs the Python validation suite on pushes and pull requests.
 - **Full Developer Workflow:** Project structure inspection, linting (`ruff` / `eslint`), test execution, diff previews, `.patch` exports, branch creation, and GitHub PR creation (`gh`).
 
 ### ☸️ Infrastructure & GitOps (`environments/`)
@@ -26,6 +31,11 @@ A local-first **AI Software & SRE Engineering Agent** powered by **Ollama** (`qw
 ```text
 .
 ├── code_agent.py                 # Local AI code agent (CLI + Gradio 6 Pixel Employee UI)
+├── validate_python.py            # Python syntax and safety test runner
+├── tests/
+│   └── test_code_agent.py        # Unit tests for agent safety behavior
+├── .github/workflows/
+│   └── python-validation.yml     # GitHub Actions validation workflow
 ├── environments/
 │   ├── argocd/
 │   │   └── argocd.tf             # Terraform bootstrap for Argo CD namespace & Helm release
